@@ -194,13 +194,8 @@
       drawBox();
     }
 
-    // ---------- events ----------
-    fab.addEventListener("click", function () { setActive(!active); });
-    $(".x").addEventListener("click", close);
-    $(".foot").addEventListener("click", function (e) {
-      var act = e.target.closest && e.target.closest("[data-act]");
-      if (!act || !picked) return;
-      var a = act.getAttribute("data-act");
+    function runAction(a) {
+      if (!picked) return;
       if (a === "open") openInEditor(picked.loc).then(function () { setStatus("Opened in editor"); }, function (err) { setStatus(err.message); });
       if (a === "again") setActive(true);
       if (a === "copy") navigator.clipboard.writeText(picked.loc.file + ":" + picked.loc.line + ":" + picked.loc.col).then(function () { setStatus("Path copied"); });
@@ -209,12 +204,35 @@
         while (el && el.getAttribute(ATTR) === picked.loc.raw) el = el.parentElement && el.parentElement.closest("[" + ATTR + "]");
         if (el) select(pick(el)); else setStatus("No parent element with source info");
       }
+    }
+
+    // ---------- events ----------
+    // Everything listens on window in the capture phase, ahead of the app's own
+    // listeners. Events from the inspector's UI never reach the page, so the app's
+    // "click outside", focus-outside and scroll-lock handlers (dropdowns, dialogs,
+    // sheets, popovers) don't fire and an open menu stays open while you inspect it.
+    function onUi(e) {
+      e.stopPropagation(); // this also skips listeners inside the shadow root, so clicks are handled here
+      var t = e.composedPath()[0];
+      var btn = t && t.closest ? t.closest("button") : null;
+      if (e.type === "mousedown" && btn) e.preventDefault(); // keep focus where it is (the app's focus trap would fight us)
+      if (e.type !== "click" || !btn) return;
+      if (btn === fab) setActive(!active);
+      else if (btn.classList.contains("x")) close();
+      else if (btn.hasAttribute("data-act")) runAction(btn.getAttribute("data-act"));
+    }
+    ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "contextmenu",
+      "touchstart", "touchend", "touchmove", "wheel", "focusin"].forEach(function (t) {
+      window.addEventListener(t, function (e) { if (isOwn(e.target)) onUi(e); }, true);
     });
 
     window.addEventListener("keydown", function (e) {
       if (e.altKey && e.shiftKey && e.code === "KeyC") { e.preventDefault(); setActive(!active); }
-      else if (e.key === "Escape") { if (active) setActive(false); else if (picked) close(); }
-    });
+      else if (e.key === "Escape" && active) setActive(false);
+      else if (e.key === "Escape" && picked) close();
+      else if (!isOwn(e.target)) return;
+      e.stopPropagation(); // otherwise this Escape would also close the app's open dialog or menu
+    }, true);
 
     document.addEventListener("pointermove", function (e) {
       if (!active) return;
@@ -228,10 +246,10 @@
       e.stopPropagation();
     }
     ["pointerdown", "pointerup", "mousedown", "mouseup", "dblclick", "contextmenu"].forEach(function (t) {
-      document.addEventListener(t, block, true);
+      window.addEventListener(t, block, true);
     });
 
-    document.addEventListener("click", function (e) {
+    window.addEventListener("click", function (e) {
       if (!active || isOwn(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
