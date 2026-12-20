@@ -6,9 +6,109 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { execFileSync, spawn } = require("node:child_process");
 
 const CONTEXT = 12;
 const OVERLAY = path.join(__dirname, "overlay.js");
+const VSCODE_WIN = new Set(["code.exe", "code - insiders.exe", "vscodium.exe"]);
+const VSCODE_LINUX = new Set(["code", "code-insiders", "codium"]);
+
+function isVSCodeRunning() {
+  try {
+    if (process.platform === "win32") {
+      const out = execFileSync("tasklist", ["/NH", "/FO", "CSV"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 5000,
+      });
+      return out.split(/\r?\n/).some((line) => {
+        const m = line.match(/^"([^"]+)"/);
+        return Boolean(m && VSCODE_WIN.has(m[1].toLowerCase()));
+      });
+    }
+    const out = execFileSync("ps", ["x", "-o", "comm="], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    return out.split(/\r?\n/).some((line) => {
+      const comm = line.trim();
+      if (!comm) return false;
+      if (process.platform === "darwin") {
+        return /\/(Visual Studio Code( - Insiders)?|VSCodium)\.app\/Contents\/MacOS\//i.test(comm);
+      }
+      return VSCODE_LINUX.has(path.posix.basename(comm).toLowerCase());
+    });
+  } catch {
+    return false;
+  }
+}
+
+function findInPath(names) {
+  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const full = path.join(dir, name);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function findAntigravity() {
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const cmd = findInPath(["antigravity-ide.cmd", "antigravity.cmd"]);
+    const installDirs = [
+      cmd && path.dirname(path.dirname(cmd)),
+      path.join(localAppData, "Programs", "Antigravity IDE"),
+      path.join(localAppData, "Programs", "Antigravity"),
+    ].filter(Boolean);
+
+    for (const dir of installDirs) {
+      const cli = path.join(dir, "resources", "app", "out", "cli.js");
+      const exe = ["Antigravity IDE.exe", "Antigravity.exe"]
+        .map((n) => path.join(dir, n))
+        .find((p) => fs.existsSync(p));
+      if (exe && fs.existsSync(cli)) {
+        return {
+          cmd: exe,
+          prefixArgs: [cli],
+          env: { ...process.env, VSCODE_DEV: "", ELECTRON_RUN_AS_NODE: "1" },
+        };
+      }
+    }
+    return null;
+  }
+
+  const bin = findInPath(["antigravity-ide", "antigravity"]);
+  if (bin) return { cmd: bin, prefixArgs: [], env: process.env };
+
+  if (process.platform === "darwin") {
+    const appBins = [
+      "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
+      "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity",
+      "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
+    ];
+    for (const appBin of appBins) {
+      if (fs.existsSync(appBin)) return { cmd: appBin, prefixArgs: [], env: process.env };
+    }
+  }
+  return null;
+}
+
+function openInAntigravity(target) {
+  const ide = findAntigravity();
+  if (!ide) return false;
+  const child = spawn(ide.cmd, [...ide.prefixArgs, "-g", target], {
+    env: ide.env,
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  child.on("error", () => {});
+  child.unref();
+  return true;
+}
 
 function machineSecret() {
   const file = path.join(os.homedir(), ".next-click-inspector-secret");
@@ -94,8 +194,12 @@ function start(root, preferredPort) {
       if (!abs) return send(res, 403, { error: "Path outside project" });
       const line = Number(url.searchParams.get("line")) || 1;
       const col = Number(url.searchParams.get("col")) || 1;
+      const target = `${abs}:${line}:${col}`;
+      if (!process.env.LAUNCH_EDITOR && !isVSCodeRunning() && openInAntigravity(target)) {
+        return send(res, 200, { ok: true });
+      }
       let error = null;
-      require("launch-editor")(`${abs}:${line}:${col}`, process.env.LAUNCH_EDITOR, (_f, msg) => {
+      require("launch-editor")(target, process.env.LAUNCH_EDITOR, (_f, msg) => {
         error = msg || "Could not open editor";
       });
       return error ? send(res, 500, { error }) : send(res, 200, { ok: true });
